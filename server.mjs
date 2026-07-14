@@ -1,0 +1,135 @@
+import http from 'node:http';
+import { existsSync, readFileSync } from 'node:fs';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { join } from 'node:path';
+import { COUNTRIES, publicCountries } from './countries.mjs';
+
+const root = process.cwd();
+if (existsSync(join(root, '.env'))) {
+  for (const line of readFileSync(join(root, '.env'), 'utf8').split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (match && !process.env[match[1]]) process.env[match[1]] = match[2].replace(/^['"]|['"]$/g, '');
+  }
+}
+
+const config = {
+  port: Number(process.env.PORT || 3001),
+  siteId: process.env.PAYZEN_SITE_ID,
+  restApiKey: process.env.PAYZEN_REST_API_KEY,
+  publicKey: process.env.PAYZEN_PUBLIC_KEY,
+  apiUrl: process.env.PAYZEN_API_URL || 'https://api.payzen.lat/api-payment/V4/Charge/CreatePayment',
+  staticUrl: process.env.PAYZEN_STATIC_URL || 'https://static.payzen.lat',
+  publicUrl: (process.env.PUBLIC_URL || '').replace(/\/$/, ''), // URL pública de ESTE backend (para IPN)
+  frontendUrl: (process.env.FRONTEND_URL || '').replace(/\/$/, ''), // URL del frontend, para el link "Volver"
+  corsOrigin: process.env.CORS_ORIGIN || '*'
+};
+
+const payments = [];
+
+function cors(res) {
+  res.setHeader('Access-Control-Allow-Origin', config.corsOrigin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+}
+function json(res, status, data) { cors(res); res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data)); }
+function html(res, status, content) { cors(res); res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' }); res.end(content); }
+async function body(req) { const chunks = []; for await (const chunk of req) chunks.push(chunk); return Buffer.concat(chunks).toString('utf8'); }
+function addEvent(payment, type, data, verified = null) {
+  const entry = { at: new Date().toISOString(), type, verified, data };
+  if (payment) payment.events.push(entry);
+  console.log(`[PayZen] ${type}`, { orderId: payment?.orderId, verified, status: data?.orderStatus });
+  return entry;
+}
+function publicCallback(path) { return config.publicUrl ? `${config.publicUrl}${path}` : undefined; }
+function authHeader() { return `Basic ${Buffer.from(`${config.siteId}:${config.restApiKey}`).toString('base64')}`; }
+
+function createPayload(input, orderId, country, acquirer) {
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error('El monto debe ser mayor que cero.');
+  const multiplier = country.decimals === 0 ? 1 : 100; // CLP no usa centavos
+  const amountInMinorUnits = Math.round(amount * multiplier);
+  if (!Number.isSafeInteger(amountInMinorUnits)) throw new Error('El monto no es válido.');
+  const dni = String(input.dni || '').trim();
+  if (dni && !/^\d{8}$/.test(dni)) throw new Error('El DNI debe tener 8 dígitos.');
+  const payload = {
+    amount: amountInMinorUnits, currency: country.currency, orderId, formAction: 'REGISTER_PAY',
+    customer: { email: String(input.email || 'cliente@test.com').trim() },
+    transactionOptions: {
+      cardOptions: {
+        mid: acquirer.mid || ''
+      }
+    }
+  };
+  if (dni) payload.customer.billingDetails = { identityCode: dni, identityType: 'DNI' };
+  const ipn = publicCallback('/api/payzen/ipn');
+  if (ipn) { payload.ipnTargetUrl = ipn; payload.urlSuccess = publicCallback('/success'); payload.urlRefused = publicCallback('/refused'); }
+  return payload;
+}
+
+async function createPayment(req, res) {
+  if (!config.siteId || !config.restApiKey) return json(res, 503, { error: 'Configura PAYZEN_SITE_ID y PAYZEN_REST_API_KEY en .env y reinicia el servidor.' });
+  try {
+    const input = JSON.parse(await body(req));
+    const country = COUNTRIES[input.country];
+    if (!country) throw new Error('País no válido.');
+    const acquirer = country.acquirers[input.acquirer];
+    if (!acquirer) throw new Error('Adquirente no válido para este país.');
+
+    const orderId = `${country.orderPrefix}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const payload = createPayload(input, orderId, country, acquirer);
+    const response = await fetch(config.apiUrl, { method: 'POST', headers: { authorization: authHeader(), 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result?.answer?.formToken) {
+      const message = result?.answer?.errorMessage || result?.answer?.errorCode || 'PayZen no devolvió un formToken.';
+      console.error('[PayZen] CreatePayment rechazado', { httpStatus: response.status, message });
+      return json(res, 502, { error: message });
+    }
+    const payment = { orderId, amount: payload.amount, currency: country.currency, country: input.country, acquirer: input.acquirer, dni: input.dni || null, status: 'CREATED', createdAt: new Date().toISOString(), events: [] };
+    addEvent(payment, 'CREATE_PAYMENT', { orderStatus: 'CREATED' }); payments.unshift(payment);
+    return json(res, 201, { orderId, formToken: result.answer.formToken });
+  } catch (error) { return json(res, 400, { error: error.message || 'Solicitud inválida.' }); }
+}
+
+function verifyAnswer(answer, hash) {
+  if (!answer || !hash || !config.restApiKey) return false;
+  const expected = createHmac('sha256', config.restApiKey).update(answer).digest('hex');
+  return hash.length === expected.length && timingSafeEqual(Buffer.from(hash), Buffer.from(expected));
+}
+async function receivePayzenEvent(req, res, eventType) {
+  const raw = await body(req);
+  const params = new URLSearchParams(raw);
+  const answerText = params.get('kr-answer');
+  let answer;
+  try { answer = answerText ? JSON.parse(answerText) : JSON.parse(raw); } catch { answer = { raw }; }
+  const verified = verifyAnswer(answerText, params.get('kr-hash'));
+  const orderId = answer?.orderDetails?.orderId;
+  const payment = payments.find(item => item.orderId === orderId);
+  if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
+  addEvent(payment, eventType, answer, verified);
+  if (eventType === 'IPN') { cors(res); res.writeHead(200, { 'content-type': 'text/plain' }); return res.end('OK'); }
+  const backLink = config.frontendUrl ? `<p><a href="${config.frontendUrl}">Volver a la aplicación</a></p>` : '<p>Ya puedes volver a la aplicación.</p>';
+  html(res, 200, `<!doctype html><meta charset="utf-8"><title>Pago PayZen</title><h1>${answer?.orderStatus === 'PAID' ? 'Pago aprobado' : 'Resultado del pago'}</h1>${backLink}`);
+}
+async function clientResult(req, res) {
+  try {
+    const answer = JSON.parse(await body(req));
+    const payment = payments.find(item => item.orderId === answer?.orderDetails?.orderId);
+    if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
+    addEvent(payment, 'CLIENT_RESULT', answer, false);
+    json(res, 202, { received: true });
+  } catch { json(res, 400, { error: 'Resultado de cliente inválido.' }); }
+}
+
+http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); return res.end(); }
+  if (req.method === 'GET' && url.pathname === '/api/config') return json(res, 200, { publicKey: config.publicKey || null, staticUrl: config.staticUrl });
+  if (req.method === 'GET' && url.pathname === '/api/countries') return json(res, 200, publicCountries());
+  if (req.method === 'GET' && url.pathname === '/api/payments') return json(res, 200, payments);
+  if (req.method === 'POST' && url.pathname === '/api/payments') return createPayment(req, res);
+  if (req.method === 'POST' && url.pathname === '/api/payments/client-result') return clientResult(req, res);
+  if (req.method === 'POST' && url.pathname === '/api/payzen/ipn') return receivePayzenEvent(req, res, 'IPN');
+  if (req.method === 'POST' && url.pathname === '/success') return receivePayzenEvent(req, res, 'SUCCESS_CALLBACK');
+  if (req.method === 'POST' && url.pathname === '/refused') return receivePayzenEvent(req, res, 'REFUSED_CALLBACK');
+  json(res, 404, { error: 'No encontrado' });
+}).listen(config.port, () => console.log(`Backend (API) disponible en http://localhost:${config.port}`));
