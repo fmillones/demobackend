@@ -142,7 +142,7 @@
  
  async function queryQrPayment(req, res, transactionId) {
    if (!config.atixApiKey) return json(res, 503, { error: 'Configura ATIX_API_KEY en .env y reinicia el servidor.' });
-a:   if (!/^\d+$/.test(String(transactionId))) return json(res, 400, { error: 'transactionId no válido.' });
+   if (!/^\d+$/.test(String(transactionId))) return json(res, 400, { error: 'transactionId no válido.' });
    try {
      const response = await fetch(`${config.atixBaseUrl}/transactions/${transactionId}`, {
        method: 'GET',
