@@ -1,6 +1,6 @@
  import http from 'node:http';
  import { existsSync, readFileSync } from 'node:fs';
- import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+ import { createHmac, createHash, randomUUID, timingSafeEqual } from 'node:crypto';
  import { join } from 'node:path';
  import { COUNTRIES, publicCountries } from './countries.mjs';
  
@@ -23,8 +23,9 @@
    corsOrigin: process.env.CORS_ORIGIN || '*',
    atixApiKey: process.env.ATIX_API_KEY || '',
    atixBaseUrl: (process.env.ATIX_BASE_URL || 'https://gateway.atix.com.pe/PaymentGatewayJWS_Sandbox/Service1.svc').replace(/\/$/, ''),
-   atixQrExpiresMin: Number(process.env.ATIX_QR_EXPIRES_MIN || 30)
- };
+   atixQrExpiresMin: Number(process.env.ATIX_QR_EXPIRES_MIN || 30),
+   atixSecurityKey: process.env.ATIX_SECURITY_KEY || '',   // <-- agrega esto
+};
  
  // El SDK móvil (Lyra.initialize) pide el "servidor" como dominio (ej. https://api.payzen.lat),
  // sin el path del webservice. Lo derivamos de PAYZEN_API_URL para no duplicar configuración.
@@ -212,6 +213,44 @@
      return json(res, 200, { verified, orderStatus: answer?.orderStatus || null });
    } catch { json(res, 400, { error: 'Resultado móvil inválido.' }); }
  }
+
+ function verifyAtixSignature(event, reference, resultCode, receivedSignature) {
+  if (!config.atixSecurityKey) return false;
+  const raw = `${event}${reference}${resultCode}${config.atixSecurityKey}`;
+  const expected = createHash('sha256').update(raw).digest('hex');
+  try {
+    return timingSafeEqual(Buffer.from(expected), Buffer.from(receivedSignature));
+  } catch { return false; }
+}
+
+async function receiveAtixWebhook(req, res) {
+  const raw = await body(req);
+  let payload;
+  try { payload = JSON.parse(raw); } catch { return json(res, 400, { error: 'Body no es JSON válido.' }); }
+
+  const { event, signature, data: wData } = payload;
+  const reference = wData?.reference;
+  const resultCode = wData?.result_transaction_code;
+
+  console.log('[Atix Webhook] Recibido', { event, reference, resultCode, signature });
+
+  const verified = verifyAtixSignature(event, reference, resultCode, signature || '');
+  if (!verified) {
+    console.warn('[Atix Webhook] Firma inválida — rechazado');
+    return json(res, 401, { error: 'Firma inválida.' });
+  }
+
+  const qrPayment = qrPayments.find(item => item.reference === reference);
+  if (qrPayment) {
+    qrPayment.status = resultCode === '00' ? 'PAID' : 'REJECTED';
+    addEvent(qrPayment, 'ATIX_WEBHOOK', { event, resultCode, reference }, verified);
+    console.log(`[Atix Webhook] Transacción actualizada | ref: ${reference} | status: ${qrPayment.status}`);
+  } else {
+    console.warn('[Atix Webhook] Referencia no encontrada en memoria', { reference });
+  }
+
+  return json(res, 200, { received: true });
+}
  
  http.createServer(async (req, res) => {
    const url = new URL(req.url, `http://${req.headers.host}`);
@@ -221,6 +260,7 @@
    if (req.method === 'GET' && url.pathname === '/api/payments') return json(res, 200, payments);
    if (req.method === 'POST' && url.pathname === '/api/payments') return createPayment(req, res);
    if (req.method === 'POST' && url.pathname === '/api/payments/qr') return createQrPayment(req, res);
+   if (req.method === 'POST' && url.pathname === '/api/atix/webhook') return receiveAtixWebhook(req, res);
    if (req.method === 'GET' && url.pathname.startsWith('/api/payments/qr/')) return queryQrPayment(req, res, url.pathname.split('/').pop());
    if (req.method === 'POST' && url.pathname === '/api/payments/client-result') return clientResult(req, res);
    if (req.method === 'POST' && url.pathname === '/api/payments/mobile-result') return mobileResult(req, res);
