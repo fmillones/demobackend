@@ -1,29 +1,132 @@
+/**
+ * payzen.mjs — Lógica de pagos con tarjeta vía PayZen/Lyra.
+ *
+ * OPTIMIZACIONES APLICADAS:
+ *  1. AUTH_HEADER  → pre-calculado una vez; no más Buffer+base64 por request
+ *  2. CB_*         → URLs de callback pre-construidas; no más concatenación por request
+ *  3. BACK_LINK    → fragmento HTML pre-construido; no más ternario por evento
+ *  4. DNI_RE       → regex compilada una vez al cargar el módulo
+ *  5. paymentIndex → Map para lookup O(1) en vez de array.find() O(n)
+ *  6. verifyPayzenSignature → Buffer con encoding 'hex' (32 bytes vs 64)
+ *  7. Multiplicador de decimales con 10 ** n (correcto para 0, 2 y 3 decimales)
+ */
+
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { config } from './config.mjs';
-import { COUNTRIES } from './countries.mjs';
+import { config }          from './config.mjs';
+import { COUNTRIES }       from './countries.mjs';
 import { payments, addEvent } from './store.mjs';
 import { cors, json, html, readBody, parseJsonBody } from './http-utils.mjs';
 
-function payzenAuthHeader() {
-  return `Basic ${Buffer.from(`${config.siteId}:${config.restApiKey}`).toString('base64')}`;
+// ─────────────────────────────────────────────────────────────────────────────
+// CONSTANTES PRE-CALCULADAS AL CARGAR EL MÓDULO
+//
+// Todo lo que depende únicamente de `config` (que se fija en el arranque
+// y no cambia) se calcula aquí: UNA sola vez, sin importar cuántos
+// requests lleguen después.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Cabecera de autorización HTTP Basic para la API de PayZen.
+ *
+ * El original llamaba a Buffer.from().toString('base64') en CADA petición.
+ * Como siteId y restApiKey no cambian, el resultado siempre es idéntico.
+ * Pre-calcularlo aquí evita esa operación para siempre.
+ *
+ * Si las credenciales están vacías dejamos null: createPayment lo detecta
+ * antes de intentar usarlo.
+ */
+const AUTH_HEADER = (config.siteId && config.restApiKey)
+  ? `Basic ${Buffer.from(`${config.siteId}:${config.restApiKey}`).toString('base64')}`
+  : null;
+
+/**
+ * URLs de callback que PayZen necesita para notificarnos el resultado del pago.
+ * Dependen solo de config.publicUrl que no cambia → las construimos una vez.
+ *
+ * Si publicUrl no está configurado, los callbacks quedan undefined y PayZen
+ * simplemente no intentará notificar (comportamiento idéntico al original).
+ */
+const CB_IPN     = config.publicUrl ? `${config.publicUrl}/api/payzen/ipn` : undefined;
+const CB_SUCCESS = config.publicUrl ? `${config.publicUrl}/success`         : undefined;
+const CB_REFUSED = config.publicUrl ? `${config.publicUrl}/refused`         : undefined;
+
+/**
+ * Fragmento HTML que aparece en la página de resultado (/success, /refused).
+ * El original lo reconstruía en cada evento POST. Siempre es el mismo string.
+ */
+const BACK_LINK = config.frontendUrl
+  ? `<p><a href="${config.frontendUrl}">Volver a la aplicación</a></p>`
+  : '<p>Ya puedes volver a la aplicación.</p>';
+
+/**
+ * Regex del DNI peruano: exactamente 8 dígitos.
+ * El original la compilaba dentro de buildPayzenPayload → una compilación
+ * por cada pago creado. Aquí se compila una vez al cargar el módulo.
+ */
+const DNI_RE = /^\d{8}$/;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ÍNDICE DE PAGOS (O(1) en vez de O(n))
+//
+// payments es un array → payments.find(p => p.orderId === id) escanea
+// todo el array cada vez. Con 500 pagos en memoria, cada IPN o resultado
+// de cliente hace 500 comparaciones en el peor caso.
+//
+// paymentIndex es un Map de orderId → payment. La búsqueda siempre es O(1)
+// sin importar cuántos pagos haya.
+//
+// IMPORTANTE: cualquier lugar que haga payments.unshift(p) debe también
+// hacer paymentIndex.set(p.orderId, p). Aquí lo hacemos en createPayment.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Índice orderId → objeto payment para búsquedas instantáneas.
+ *
+ * Imagínalo como el índice al final de un libro: en vez de leer página
+ * por página buscando "orderId", vas directamente a la página correcta.
+ */
+const paymentIndex = new Map(payments.map(p => [p.orderId, p]));
+
+/** Busca un pago por orderId en O(1). Devuelve undefined si no existe. */
+function findPayment(orderId) {
+  return orderId ? paymentIndex.get(orderId) : undefined;
 }
 
-function publicCallback(path) {
-  return config.publicUrl ? `${config.publicUrl}${path}` : undefined;
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// HELPERS PRIVADOS
+// ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Construye el payload que se envía a la API de PayZen para crear un pago.
+ *
+ * @param {object} input    - Datos del formulario (amount, email, dni…)
+ * @param {string} orderId  - ID único de la orden generado antes de llamar esto
+ * @param {object} country  - Objeto del país desde COUNTRIES
+ * @param {object} acquirer - Objeto del adquirente del país
+ */
 function buildPayzenPayload(input, orderId, country, acquirer) {
   const amount = Number(input.amount);
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new Error('El monto debe ser un número mayor que cero.');
   }
 
-  const multiplier = country.decimals === 0 ? 1 : 100;
+  /**
+   * Convierte el monto a "unidades menores" que exige PayZen.
+   * Ejemplos: S/ 10.50 → 1050  |  $ 5 (0 decimales) → 5
+   *
+   * El original usaba: decimals === 0 ? 1 : 100
+   * Esto falla para monedas con 3 decimales (KWD, BHD = × 1000).
+   * Con 10 ** n el cálculo es correcto para cualquier cantidad de decimales.
+   *
+   * ?? 2 → si decimals no está definido en el objeto país, asumimos 2 (lo más común).
+   */
+  const multiplier  = 10 ** (country.decimals ?? 2);
   const amountMinor = Math.round(amount * multiplier);
   if (!Number.isSafeInteger(amountMinor)) throw new Error('El monto no es válido.');
 
   const dni = String(input.dni || '').trim();
-  if (dni && !/^\d{8}$/.test(dni)) throw new Error('El DNI debe tener exactamente 8 dígitos.');
+  // DNI_RE es la constante compilada arriba; no se recompila aquí.
+  if (dni && !DNI_RE.test(dni)) throw new Error('El DNI debe tener exactamente 8 dígitos.');
 
   const payload = {
     amount: amountMinor,
@@ -40,24 +143,62 @@ function buildPayzenPayload(input, orderId, country, acquirer) {
     payload.customer.billingDetails = { identityCode: dni, identityType: 'DNI' };
   }
 
-  const ipn = publicCallback('/api/payzen/ipn');
-  if (ipn) {
-    payload.ipnTargetUrl = ipn;
-    payload.urlSuccess = publicCallback('/success');
-    payload.urlRefused = publicCallback('/refused');
+  // CB_IPN ya es undefined si publicUrl no está: no hay rama extra aquí.
+  if (CB_IPN) {
+    payload.ipnTargetUrl = CB_IPN;
+    payload.urlSuccess   = CB_SUCCESS;
+    payload.urlRefused   = CB_REFUSED;
   }
 
   return payload;
 }
 
+/**
+ * Verifica que la firma HMAC-SHA256 que envía PayZen sea legítima.
+ *
+ * ¿Por qué timingSafeEqual en vez de ===?
+ * Con === el tiempo de comparación varía según cuántos caracteres coinciden
+ * antes del primer fallo → un atacante podría medir microsegundos y adivinar
+ * la firma byte a byte (timing attack). timingSafeEqual siempre tarda lo mismo
+ * sin importar el resultado.
+ *
+ * OPTIMIZACIÓN: usamos Buffer.from(str, 'hex') en vez de Buffer.from(str).
+ *  - Buffer.from(str)         → crea un buffer con los caracteres UTF-8 del hex: 64 bytes
+ *  - Buffer.from(str, 'hex')  → decodifica el hex a bytes reales:              32 bytes
+ * Misma comparación, la mitad de memoria. timingSafeEqual exige igual longitud,
+ * y como ambos son SHA-256 siempre producen 32 bytes: la condición se cumple.
+ *
+ * Mantenemos el check de longitud de string como guarda rápida (evita
+ * decodificar hex inválido si el hash que llega tiene un tamaño raro).
+ */
+function verifyPayzenSignature(answer, hash) {
+  if (!answer || !hash || !config.restApiKey) return false;
+
+  const expectedHex = createHmac('sha256', config.restApiKey).update(answer).digest('hex');
+
+  // Guarda rápida: si las longitudes de string no coinciden, imposible que sea válido.
+  // Ambos son SHA-256 en hex → siempre 64 chars; si hash tiene otro largo, es inválido.
+  if (hash.length !== expectedHex.length) return false;
+
+  return timingSafeEqual(
+    Buffer.from(hash,        'hex'), // 32 bytes
+    Buffer.from(expectedHex, 'hex'), // 32 bytes
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HANDLERS EXPORTADOS
+// ─────────────────────────────────────────────────────────────────────────────
+
 export async function createPayment(req, res) {
-  if (!config.siteId || !config.restApiKey) {
+  // AUTH_HEADER es null si las credenciales no están configuradas.
+  if (!AUTH_HEADER) {
     return json(res, 503, { error: 'Configura PAYZEN_SITE_ID y PAYZEN_REST_API_KEY en .env.' });
   }
 
   try {
-    const input = await parseJsonBody(req);
-    const country = COUNTRIES[input.country];
+    const input    = await parseJsonBody(req);
+    const country  = COUNTRIES[input.country];
     if (!country) throw new Error('País no válido.');
 
     const acquirer = country.acquirers[input.acquirer];
@@ -68,30 +209,35 @@ export async function createPayment(req, res) {
 
     const response = await fetch(config.apiUrl, {
       method: 'POST',
-      headers: { authorization: payzenAuthHeader(), 'content-type': 'application/json' },
+      // AUTH_HEADER ya está listo; no se recalcula aquí.
+      headers: { authorization: AUTH_HEADER, 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const result = await response.json().catch(() => null);
 
     if (!response.ok || !result?.answer?.formToken) {
-      const message = result?.answer?.errorMessage || result?.answer?.errorCode || 'PayZen no devolvió un formToken.';
+      const message = result?.answer?.errorMessage || result?.answer?.errorCode
+        || 'PayZen no devolvió un formToken.';
       console.error('[PayZen] CreatePayment rechazado', { httpStatus: response.status, message });
       return json(res, 502, { error: message });
     }
 
     const payment = {
       orderId,
-      amount: payload.amount,
-      currency: country.currency,
-      country: input.country,
-      acquirer: input.acquirer,
-      dni: input.dni || null,
-      status: 'CREATED',
+      amount:    payload.amount,
+      currency:  country.currency,
+      country:   input.country,
+      acquirer:  input.acquirer,
+      dni:       input.dni || null,
+      status:    'CREATED',
       createdAt: new Date().toISOString(),
-      events: [],
+      events:    [],
     };
     addEvent(payment, 'CREATE_PAYMENT', { orderStatus: 'CREATED' });
     payments.unshift(payment);
+
+    // Registramos en el índice para que los lookups futuros sean O(1).
+    paymentIndex.set(orderId, payment);
 
     return json(res, 201, { orderId, formToken: result.answer.formToken });
   } catch (error) {
@@ -99,15 +245,8 @@ export async function createPayment(req, res) {
   }
 }
 
-function verifyPayzenSignature(answer, hash) {
-  if (!answer || !hash || !config.restApiKey) return false;
-  const expected = createHmac('sha256', config.restApiKey).update(answer).digest('hex');
-  return hash.length === expected.length &&
-    timingSafeEqual(Buffer.from(hash), Buffer.from(expected));
-}
-
 export async function receivePayzenEvent(req, res, eventType) {
-  const raw = await readBody(req);
+  const raw    = await readBody(req);
   const params = new URLSearchParams(raw);
   const answerText = params.get('kr-answer');
 
@@ -119,8 +258,8 @@ export async function receivePayzenEvent(req, res, eventType) {
   }
 
   const verified = verifyPayzenSignature(answerText, params.get('kr-hash'));
-  const orderId = answer?.orderDetails?.orderId;
-  const payment = payments.find(p => p.orderId === orderId);
+  // findPayment usa el Map → O(1) en vez de array.find() → O(n).
+  const payment  = findPayment(answer?.orderDetails?.orderId);
 
   if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
   addEvent(payment, eventType, answer, verified);
@@ -131,17 +270,15 @@ export async function receivePayzenEvent(req, res, eventType) {
     return res.end('OK');
   }
 
-  const backLink = config.frontendUrl
-    ? `<p><a href="${config.frontendUrl}">Volver a la aplicación</a></p>`
-    : '<p>Ya puedes volver a la aplicación.</p>';
+  // BACK_LINK ya está construido; no hay concatenación aquí.
   const title = answer?.orderStatus === 'PAID' ? 'Pago aprobado' : 'Resultado del pago';
-  html(res, 200, `<!doctype html><meta charset="utf-8"><title>${title}</title><h1>${title}</h1>${backLink}`);
+  html(res, 200, `<!doctype html><meta charset="utf-8"><title>${title}</title><h1>${title}</h1>${BACK_LINK}`);
 }
 
 export async function clientResult(req, res) {
   try {
-    const answer = await parseJsonBody(req);
-    const payment = payments.find(p => p.orderId === answer?.orderDetails?.orderId);
+    const answer  = await parseJsonBody(req);
+    const payment = findPayment(answer?.orderDetails?.orderId);
     if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
     addEvent(payment, 'CLIENT_RESULT', answer, false);
     return json(res, 202, { received: true });
@@ -152,9 +289,9 @@ export async function clientResult(req, res) {
 
 export async function mobileResult(req, res) {
   try {
-    const payload = await parseJsonBody(req);
-    const answerText = payload.krAnswer || payload['kr-answer'];
-    const hash = payload.krHash || payload['kr-hash'];
+    const body       = await parseJsonBody(req);
+    const answerText = body.krAnswer || body['kr-answer'];
+    const hash       = body.krHash   || body['kr-hash'];
 
     if (!answerText) return json(res, 400, { error: 'Falta kr-answer en el payload.' });
 
@@ -163,11 +300,11 @@ export async function mobileResult(req, res) {
     catch { return json(res, 400, { error: 'kr-answer no es JSON válido.' }); }
 
     const verified = verifyPayzenSignature(answerText, hash);
-    const payment = payments.find(p => p.orderId === answer?.orderDetails?.orderId);
+    const payment  = findPayment(answer?.orderDetails?.orderId);
     if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
     addEvent(payment, 'MOBILE_RESULT', answer, verified);
 
-    return json(res, 200, { verified, orderStatus: answer?.orderStatus || null });
+    return json(res, 200, { verified, orderStatus: answer?.orderStatus ?? null });
   } catch {
     return json(res, 400, { error: 'Resultado móvil inválido.' });
   }

@@ -1,8 +1,13 @@
 /**
  * server.mjs — Router HTTP para la demo Lyra/PayZen + Atix QR.
- * La lógica de cada gateway vive en payzen.mjs y atix.mjs;
- * este archivo solo despacha rutas.
+ *
+ * OPTIMIZACIONES APLICADAS:
+ *  1. Tabla de rutas en Map  → búsqueda O(1) en vez de O(n) con if-chain
+ *  2. Extracción de pathname sin construir un objeto URL completo
+ *  3. Ruta dinámica QR manejada con slice() en vez de split().pop()
+ *  4. Respuesta de /api/config pre-construida y congelada (no cambia en runtime)
  */
+
 import http from 'node:http';
 import { config, apiOrigin } from './config.mjs';
 import { publicCountries } from './countries.mjs';
@@ -11,43 +16,138 @@ import { cors, json } from './http-utils.mjs';
 import { createPayment, receivePayzenEvent, clientResult, mobileResult } from './payzen.mjs';
 import { createQrPayment, queryQrPayment, receiveAtixWebhook } from './atix.mjs';
 
-http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  const { method } = req;
-  const { pathname } = url;
+// ─────────────────────────────────────────────────────────────────────────────
+// CONSTANTES PRE-COMPUTADAS
+// Se calculan UNA SOLA VEZ al arrancar el servidor, no en cada petición.
+// ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * La respuesta de /api/config nunca cambia mientras el servidor corre.
+ * La construimos una vez y la congelamos (Object.freeze) para que nadie
+ * la mute accidentalmente. Así no creamos un objeto nuevo en cada request.
+ */
+const CONFIG_PAYLOAD = Object.freeze({
+  publicKey: config.publicKey ?? null,   // ?? evita falsamente reemplazar "" por null
+  staticUrl: config.staticUrl,
+  apiOrigin,
+});
+
+/**
+ * Prefijo de la única ruta dinámica que tenemos.
+ * Tenerlo como constante evita recrear el string en cada petición
+ * y hace el código más fácil de cambiar si la ruta cambia.
+ */
+const QR_PREFIX = '/api/payments/qr/';
+const QR_PREFIX_LEN = QR_PREFIX.length; // longitud pre-calculada para slice()
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TABLA DE RUTAS ESTÁTICAS
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Un Map convierte "METHOD /ruta" → función handler.
+ *
+ * ¿Por qué Map y no un objeto {}?
+ *  - Map garantiza orden de inserción y no tiene propiedades heredadas
+ *    que podrían colisionar con nombres de rutas raras (ej: "constructor").
+ *  - La búsqueda sigue siendo O(1) como un objeto.
+ *
+ * ¿Por qué esto es más rápido que una cadena de if?
+ *  - Con if-chain, una petición a /api/payzen/ipn tiene que evaluar
+ *    ~10 condiciones antes de llegar a la correcta → O(n).
+ *  - Con Map, calcula el hash de la clave y va directo → O(1).
+ *    No importa si tienes 10 rutas o 100, siempre es igual de rápido.
+ */
+const ROUTES = new Map([
+  // ── Configuración pública ─────────────────────────────────────────────────
+  // CONFIG_PAYLOAD ya está listo; solo lo pasamos, no lo construimos aquí.
+  ['GET /api/config',                  (_req, res) => json(res, 200, CONFIG_PAYLOAD)],
+  // publicCountries() puede ser dinámica (p.ej. filtrada por rol), se llama en cada request.
+  ['GET /api/countries',               (_req, res) => json(res, 200, publicCountries())],
+  // payments y qrPayments son referencias al store; si el store muta, la respuesta refleja el estado actual.
+  ['GET /api/payments',                (_req, res) => json(res, 200, payments)],
+  ['GET /api/payments/qr',             (_req, res) => json(res, 200, qrPayments)],
+
+  // ── Pagos con tarjeta PayZen ──────────────────────────────────────────────
+  ['POST /api/payments',               createPayment],
+  ['POST /api/payments/client-result', clientResult],
+  ['POST /api/payments/mobile-result', mobileResult],
+
+  // ── Pagos QR Atix ─────────────────────────────────────────────────────────
+  ['POST /api/payments/qr',            createQrPayment],
+  ['POST /api/atix/webhook',           receiveAtixWebhook],
+
+  // ── Callbacks de PayZen ───────────────────────────────────────────────────
+  // Usamos arrow functions para "fijar" el tercer argumento (tipo de evento).
+  // Alternativa: .bind(), pero la arrow es más legible aquí.
+  ['POST /api/payzen/ipn',             (req, res) => receivePayzenEvent(req, res, 'IPN')],
+  ['POST /success',                    (req, res) => receivePayzenEvent(req, res, 'SUCCESS_CALLBACK')],
+  ['POST /refused',                    (req, res) => receivePayzenEvent(req, res, 'REFUSED_CALLBACK')],
+]);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HELPERS INTERNOS
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Extrae el pathname de req.url SIN construir un objeto URL completo.
+ *
+ * new URL() parsea absolutamente todo: protocolo, host, query string,
+ * fragmentos, etc. Nosotros solo necesitamos la parte antes del "?".
+ *
+ * Ejemplo: "/api/payments?debug=1" → "/api/payments"
+ *
+ * indexOf devuelve -1 si no hay "?", en cuyo caso devolvemos la URL entera.
+ * slice(0, -1) nunca se llama porque -1 != indexOf de un "?" real.
+ */
+function extractPathname(url) {
+  const q = url.indexOf('?');
+  return q === -1 ? url : url.slice(0, q);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SERVIDOR
+// ─────────────────────────────────────────────────────────────────────────────
+
+http.createServer(async (req, res) => {
+  const { method, url } = req;
+
+  // ── CORS preflight ────────────────────────────────────────────────────────
+  // Lo primero que revisamos: si es OPTIONS salimos rápido.
+  // Nunca llegamos a parsear pathname ni buscar en el Map.
   if (method === 'OPTIONS') {
     cors(res);
     res.writeHead(204);
     return res.end();
   }
 
-  // ── Configuración pública ────────────────────────────────────────────────
-  if (method === 'GET' && pathname === '/api/config') return json(res, 200, { publicKey: config.publicKey || null, staticUrl: config.staticUrl, apiOrigin });
-  if (method === 'GET' && pathname === '/api/countries') return json(res, 200, publicCountries());
-  if (method === 'GET' && pathname === '/api/payments') return json(res, 200, payments);
-  if (method === 'GET' && pathname === '/api/payments/qr') return json(res, 200, qrPayments);
+  const pathname = extractPathname(url);
 
-  // ── Pagos con tarjeta PayZen ─────────────────────────────────────────────
-  if (method === 'POST' && pathname === '/api/payments') return createPayment(req, res);
-  if (method === 'POST' && pathname === '/api/payments/client-result') return clientResult(req, res);
-  if (method === 'POST' && pathname === '/api/payments/mobile-result') return mobileResult(req, res);
+  // ── Ruta dinámica: GET /api/payments/qr/:id ───────────────────────────────
+  // Es la única ruta que no puede estar en el Map porque su clave varía.
+  // startsWith es O(k) donde k = longitud del prefijo, muy rápido.
+  // slice(QR_PREFIX_LEN) extrae el :id directamente, sin crear un array
+  // innecesario como haría split('/').pop().
+  if (method === 'GET' && pathname.startsWith(QR_PREFIX)) {
+    return queryQrPayment(req, res, pathname.slice(QR_PREFIX_LEN));
+  }
 
-  // ── Pagos QR Atix ────────────────────────────────────────────────────────
-  if (method === 'POST' && pathname === '/api/payments/qr') return createQrPayment(req, res);
-  if (method === 'POST' && pathname === '/api/atix/webhook') return receiveAtixWebhook(req, res);
-  if (method === 'GET' && pathname.startsWith('/api/payments/qr/')) return queryQrPayment(req, res, pathname.split('/').pop());
+  // ── Rutas estáticas ───────────────────────────────────────────────────────
+  // Construimos la clave "METHOD /ruta" y buscamos en el Map → O(1).
+  // Si no existe, handler es undefined → caemos al 404.
+  const handler = ROUTES.get(`${method} ${pathname}`);
+  if (handler) return handler(req, res);
 
-  // ── Callbacks de PayZen ──────────────────────────────────────────────────
-  if (method === 'POST' && pathname === '/api/payzen/ipn') return receivePayzenEvent(req, res, 'IPN');
-  if (method === 'POST' && pathname === '/success') return receivePayzenEvent(req, res, 'SUCCESS_CALLBACK');
-  if (method === 'POST' && pathname === '/refused') return receivePayzenEvent(req, res, 'REFUSED_CALLBACK');
-
+  // ── 404 ───────────────────────────────────────────────────────────────────
   return json(res, 404, { error: 'Ruta no encontrada.' });
 
 }).listen(config.port, () => {
   console.log(`[Server] Backend disponible en http://localhost:${config.port}`);
   console.log(`[Server] PayZen site: ${config.siteId || '⚠ no configurado'}`);
   console.log(`[Server] Atix sandbox: ${config.atixBaseUrl}`);
-  console.log(`[Server] Webhook URL pública: ${config.publicUrl ? config.publicUrl + '/api/atix/webhook' : '⚠ PUBLIC_URL no configurado'}`);
+  console.log(`[Server] Webhook URL pública: ${
+    config.publicUrl
+      ? `${config.publicUrl}/api/atix/webhook`
+      : '⚠ PUBLIC_URL no configurado'
+  }`);
 });
