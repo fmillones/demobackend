@@ -1,10 +1,12 @@
 // ─────────────────────────────────────────────────────────────
 // atix.mjs — Todo lo relacionado a pagos con código QR (Atix)
 // ─────────────────────────────────────────────────────────────
-// Este archivo hace 3 cosas:
+// Este archivo hace 4 cosas:
 //   1) Pide a Atix que genere un código QR nuevo (createQrPayment)
 //   2) Pregunta a Atix si ya pagaron ese QR (queryQrPayment)
-//   3) Escucha cuando Atix nos avisa solo, sin que preguntemos,
+//   3) Lee lo que YA tenemos guardado localmente de un QR, sin
+//      llamar a Atix de nuevo (getQrPaymentRecord)
+//   4) Escucha cuando Atix nos avisa solo, sin que preguntemos,
 //      que un pago se completó (receiveAtixWebhook)
 
 import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
@@ -111,7 +113,7 @@ export async function createQrPayment(req, res) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 2) Preguntar si un QR ya fue pagado
+// 2) Preguntar si un QR ya fue pagado (llama a Atix en vivo)
 // ─────────────────────────────────────────────────────────────
 /**
  * GET /api/payments/qr/:transactionId
@@ -165,7 +167,28 @@ export async function queryQrPayment(req, res, transactionId) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 3) Recibir el aviso automático de Atix (webhook)
+// 3) Leer lo que YA tenemos guardado de un QR (sin llamar a Atix)
+// ─────────────────────────────────────────────────────────────
+/**
+ * GET /api/payments/qr/record/:transactionId
+ *
+ * A diferencia de queryQrPayment (que llama a Atix cada vez),
+ * esto solo lee la libreta local — incluye el historial completo
+ * de `events`, así el frontend puede revisar si ya llegó el
+ * webhook (ATIX_WEBHOOK) sin generar una llamada extra a Atix en
+ * cada sondeo (polling).
+ */
+export function getQrPaymentRecord(req, res, transactionId) {
+  if (!TRANSACTION_ID_PATTERN.test(String(transactionId))) {
+    return json(res, 400, { error: 'transactionId debe ser numérico.' });
+  }
+  const qrPayment = findQrByTransactionId(transactionId);
+  if (!qrPayment) return json(res, 404, { error: 'Pago QR no encontrado.' });
+  return json(res, 200, qrPayment);
+}
+
+// ─────────────────────────────────────────────────────────────
+// 4) Recibir el aviso automático de Atix (webhook)
 // ─────────────────────────────────────────────────────────────
 /**
  * Comprueba que el aviso realmente vino de Atix y no de un
@@ -196,9 +219,9 @@ function verifyAtixSignature(event, reference, resultCode, receivedSignature) {
 /**
  * POST /api/atix/webhook
  *
-197a:  * A diferencia de queryQrPayment (donde nosotros preguntamos),
-197b:  * aquí es Atix quien nos toca la puerta solito para avisarnos
-197c:  * "oye, ese pago ya se completó" — sin que se lo pidamos.
+ * A diferencia de queryQrPayment (donde nosotros preguntamos),
+ * aquí es Atix quien nos toca la puerta solito para avisarnos
+ * "oye, ese pago ya se completó" — sin que se lo pidamos.
  */
 export async function receiveAtixWebhook(req, res) {
   let payload;

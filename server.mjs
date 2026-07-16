@@ -4,8 +4,12 @@
  * OPTIMIZACIONES APLICADAS:
  *  1. Tabla de rutas en Map  → búsqueda O(1) en vez de O(n) con if-chain
  *  2. Extracción de pathname sin construir un objeto URL completo
- *  3. Ruta dinámica QR manejada con slice() en vez de split().pop()
+ *  3. Rutas dinámicas manejadas con slice() en vez de split().pop()
  *  4. Respuesta de /api/config pre-construida y congelada (no cambia en runtime)
+ *
+ * RUTAS NUEVAS:
+ *  - GET /api/payments/:orderId              → un solo pago con tarjeta (payzen.getPayment)
+ *  - GET /api/payments/qr/record/:txId       → registro local de un QR, sin llamar a Atix
  */
 
 import http from 'node:http';
@@ -13,8 +17,8 @@ import { config, apiOrigin } from './config.mjs';
 import { publicCountries } from './countries.mjs';
 import { payments, qrPayments } from './store.mjs';
 import { cors, json } from './http-utils.mjs';
-import { createPayment, receivePayzenEvent, clientResult, mobileResult } from './payzen.mjs';
-import { createQrPayment, queryQrPayment, receiveAtixWebhook } from './atix.mjs';
+import { createPayment, receivePayzenEvent, clientResult, mobileResult, getPayment } from './payzen.mjs';
+import { createQrPayment, queryQrPayment, receiveAtixWebhook, getQrPaymentRecord } from './atix.mjs';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CONSTANTES PRE-COMPUTADAS
@@ -33,12 +37,23 @@ const CONFIG_PAYLOAD = Object.freeze({
 });
 
 /**
- * Prefijo de la única ruta dinámica que tenemos.
- * Tenerlo como constante evita recrear el string en cada petición
- * y hace el código más fácil de cambiar si la ruta cambia.
+ * Prefijos de rutas dinámicas. Tenerlos como constantes evita recrear
+ * el string en cada petición y hace el código más fácil de cambiar
+ * si alguna ruta cambia.
+ *
+ * ORDEN IMPORTA: QR_RECORD_PREFIX empieza igual que QR_PREFIX
+ * ("/api/payments/qr/") pero es más largo/específico, así que debe
+ * revisarse ANTES en el handler de abajo.
  */
+const QR_RECORD_PREFIX = '/api/payments/qr/record/';
+const QR_RECORD_PREFIX_LEN = QR_RECORD_PREFIX.length;
+
 const QR_PREFIX = '/api/payments/qr/';
-const QR_PREFIX_LEN = QR_PREFIX.length; // longitud pre-calculada para slice()
+const QR_PREFIX_LEN = QR_PREFIX.length;
+
+// Ruta para leer un solo pago con tarjeta por su orderId.
+const PAYMENT_PREFIX = '/api/payments/';
+const PAYMENT_PREFIX_LEN = PAYMENT_PREFIX.length;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // TABLA DE RUTAS ESTÁTICAS
@@ -123,8 +138,14 @@ http.createServer(async (req, res) => {
 
   const pathname = extractPathname(url);
 
-  // ── Ruta dinámica: GET /api/payments/qr/:id ───────────────────────────────
-  // Es la única ruta que no puede estar en el Map porque su clave varía.
+  // ── Ruta dinámica: GET /api/payments/qr/record/:id ────────────────────────
+  // Debe revisarse ANTES que QR_PREFIX porque comparte el mismo inicio
+  // de string pero es más específica ("record/" adicional).
+  if (method === 'GET' && pathname.startsWith(QR_RECORD_PREFIX)) {
+    return getQrPaymentRecord(req, res, pathname.slice(QR_RECORD_PREFIX_LEN));
+  }
+
+  // ── Ruta dinámica: GET /api/payments/qr/:id (consulta en vivo a Atix) ─────
   // startsWith es O(k) donde k = longitud del prefijo, muy rápido.
   // slice(QR_PREFIX_LEN) extrae el :id directamente, sin crear un array
   // innecesario como haría split('/').pop().
@@ -134,9 +155,16 @@ http.createServer(async (req, res) => {
 
   // ── Rutas estáticas ───────────────────────────────────────────────────────
   // Construimos la clave "METHOD /ruta" y buscamos en el Map → O(1).
-  // Si no existe, handler es undefined → caemos al 404.
+  // Si no existe, handler es undefined → seguimos revisando abajo.
   const handler = ROUTES.get(`${method} ${pathname}`);
   if (handler) return handler(req, res);
+
+  // ── Ruta dinámica: GET /api/payments/:orderId ──────────────────────────────
+  // Va DESPUÉS del Map porque "/api/payments" y "/api/payments/qr" exactos
+  // ya se resolvieron ahí arriba; a este punto solo llegan orderIds reales.
+  if (method === 'GET' && pathname.startsWith(PAYMENT_PREFIX)) {
+    return getPayment(req, res, pathname.slice(PAYMENT_PREFIX_LEN));
+  }
 
   // ── 404 ───────────────────────────────────────────────────────────────────
   return json(res, 404, { error: 'Ruta no encontrada.' });

@@ -245,6 +245,21 @@ export async function createPayment(req, res) {
   }
 }
 
+/**
+ * GET /api/payments/:orderId
+ *
+ * Devuelve UN SOLO pago con tarjeta (con su historial de `events`,
+ * incluido el IPN si ya llegó). El frontend usa esto para mostrar
+ * exactamente lo que pasó con ESTE pago, en vez de traer la lista
+ * completa de todos los pagos hechos desde que el servidor arrancó
+ * (eso era lo que hacía parecer que los datos "no se limpiaban").
+ */
+export function getPayment(req, res, orderId) {
+  const payment = findPayment(orderId);
+  if (!payment) return json(res, 404, { error: 'Pago no encontrado.' });
+  return json(res, 200, payment);
+}
+
 export async function receivePayzenEvent(req, res, eventType) {
   const raw    = await readBody(req);
   const params = new URLSearchParams(raw);
