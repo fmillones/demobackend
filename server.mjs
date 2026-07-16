@@ -60,7 +60,6 @@ const config = {
 const apiOrigin = new URL(config.apiUrl).origin;
 
 // ─── Almacenamiento en memoria ────────────────────────────────────────────────
-// En producción, persistir en base de datos (PostgreSQL, Redis, etc.).
 // Los arrays crecen sin límite durante la vida del proceso — aceptable para demo.
 const payments   = []; // Pagos con tarjeta PayZen
 const qrPayments = []; // Pagos QR Atix
@@ -159,7 +158,7 @@ function buildPayzenPayload(input, orderId, country, acquirer) {
     amount:      amountMinor,
     currency:    country.currency,
     orderId,
-    formAction:  'REGISTER_PAY',
+    formAction:  'REGISTER_PAY', //mejorar
     customer:    { email: String(input.email || 'cliente@test.com').trim() },
     transactionOptions: {
       cardOptions: { mid: acquirer.mid || '' },
@@ -529,6 +528,7 @@ http.createServer(async (req, res) => {
   if (method === 'GET'  && pathname === '/api/config')    return json(res, 200, { publicKey: config.publicKey || null, staticUrl: config.staticUrl, apiOrigin });
   if (method === 'GET'  && pathname === '/api/countries') return json(res, 200, publicCountries());
   if (method === 'GET'  && pathname === '/api/payments')  return json(res, 200, payments);
+  if (req.method === 'GET' && url.pathname === '/api/payments/qr') return json(res, 200, qrPayments);
 
   // ── Pagos con tarjeta PayZen ────────────────────────────────────────────────
   if (method === 'POST' && pathname === '/api/payments')               return createPayment(req, res);
