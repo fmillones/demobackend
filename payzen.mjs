@@ -1,20 +1,24 @@
 /**
- * payzen.mjs — Lógica de pagos con tarjeta vía PayZen/Lyra.
+ * payzen.mjs — Lógica de pagos con tarjeta y tokens vía PayZen/Lyra.
  *
  * OPTIMIZACIONES APLICADAS:
  *  1. AUTH_HEADER  → pre-calculado una vez; no más Buffer+base64 por request
  *  2. CB_*         → URLs de callback pre-construidas; no más concatenación por request
  *  3. BACK_LINK    → fragmento HTML pre-construido; no más ternario por evento
  *  4. DNI_RE       → regex compilada una vez al cargar el módulo
- *  5. paymentIndex → Map para lookup O(1) en vez de array.find() O(n)
+ *  5. paymentIndex / tokenIndex → Map para lookup O(1) en vez de array.find() O(n)
  *  6. verifyPayzenSignature → Buffer con encoding 'hex' (32 bytes vs 64)
  *  7. Multiplicador de decimales con 10 ** n (correcto para 0, 2 y 3 decimales)
+ *
+ * NUEVO: Charge/CreateToken — permite registrar una tarjeta sin cobrar
+ * (transacción de tipo VERIFICATION, monto 0). El alias resultante
+ * (paymentMethodToken) queda guardado en el registro del token.
  */
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { config }          from './config.mjs';
+import { config, apiOrigin } from './config.mjs';
 import { COUNTRIES }       from './countries.mjs';
-import { payments, addEvent } from './store.mjs';
+import { payments, tokens, addEvent } from './store.mjs';
 import { cors, json, html, readBody, parseJsonBody } from './http-utils.mjs';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -38,6 +42,19 @@ import { cors, json, html, readBody, parseJsonBody } from './http-utils.mjs';
 const AUTH_HEADER = (config.siteId && config.restApiKey)
   ? `Basic ${Buffer.from(`${config.siteId}:${config.restApiKey}`).toString('base64')}`
   : null;
+
+/**
+ * URL de la API de Charge/CreateToken.
+ *
+ * Vive en el mismo host que Charge/CreatePayment (config.apiUrl), así que
+ * la construimos a partir de apiOrigin en vez de pedir otra variable de
+ * entorno: si algún día cambia el dominio de PayZen, solo se toca
+ * PAYZEN_API_URL en el .env y esta URL se actualiza sola.
+ *
+ * Si apiOrigin quedó vacío (PAYZEN_API_URL malformada), TOKEN_API_URL
+ * también queda vacío y createToken lo detecta antes de llamar a fetch().
+ */
+const TOKEN_API_URL = apiOrigin ? `${apiOrigin}/api-payment/V4/Charge/CreateToken` : '';
 
 /**
  * URLs de callback que PayZen necesita para notificarnos el resultado del pago.
@@ -66,30 +83,44 @@ const BACK_LINK = config.frontendUrl
 const DNI_RE = /^\d{8}$/;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ÍNDICE DE PAGOS (O(1) en vez de O(n))
+// ÍNDICES (O(1) en vez de O(n))
 //
-// payments es un array → payments.find(p => p.orderId === id) escanea
-// todo el array cada vez. Con 500 pagos en memoria, cada IPN o resultado
+// payments/tokens son arrays → payments.find(p => p.orderId === id) escanea
+// todo el array cada vez. Con 500 registros en memoria, cada IPN o resultado
 // de cliente hace 500 comparaciones en el peor caso.
 //
-// paymentIndex es un Map de orderId → payment. La búsqueda siempre es O(1)
-// sin importar cuántos pagos haya.
+// paymentIndex/tokenIndex son Map de orderId → registro. La búsqueda siempre
+// es O(1) sin importar cuántos registros haya.
 //
-// IMPORTANTE: cualquier lugar que haga payments.unshift(p) debe también
-// hacer paymentIndex.set(p.orderId, p). Aquí lo hacemos en createPayment.
+// IMPORTANTE: cualquier lugar que haga payments.unshift(p) o tokens.unshift(t)
+// debe también actualizar el Map correspondiente. Aquí lo hacemos en
+// createPayment y createToken.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Índice orderId → objeto payment para búsquedas instantáneas.
- *
- * Imagínalo como el índice al final de un libro: en vez de leer página
- * por página buscando "orderId", vas directamente a la página correcta.
- */
+/** Índice orderId → objeto payment para búsquedas instantáneas. */
 const paymentIndex = new Map(payments.map(p => [p.orderId, p]));
+
+/** Índice orderId → objeto token para búsquedas instantáneas. */
+const tokenIndex = new Map(tokens.map(t => [t.orderId, t]));
 
 /** Busca un pago por orderId en O(1). Devuelve undefined si no existe. */
 function findPayment(orderId) {
   return orderId ? paymentIndex.get(orderId) : undefined;
+}
+
+/** Busca un token por orderId en O(1). Devuelve undefined si no existe. */
+function findToken(orderId) {
+  return orderId ? tokenIndex.get(orderId) : undefined;
+}
+
+/**
+ * Busca un orderId en AMBOS índices (pagos y tokens), porque los callbacks
+ * de PayZen (IPN, /success, /refused, mobile-result) llegan al mismo sitio
+ * sin importar si el orderId original vino de Charge/CreatePayment o de
+ * Charge/CreateToken.
+ */
+function findOrderRecord(orderId) {
+  return findPayment(orderId) || findToken(orderId);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -154,6 +185,49 @@ function buildPayzenPayload(input, orderId, country, acquirer) {
 }
 
 /**
+ * Construye el payload para Charge/CreateToken (registro de tarjeta SIN pago).
+ *
+ * Según la documentación de PayZen, los campos obligatorios son:
+ *  - currency
+ *  - customer.email
+ * y los recomendados:
+ *  - orderId (ya lo generamos antes de llamar esto)
+ *  - customer.reference
+ *
+ * A diferencia de buildPayzenPayload, aquí NO se envía `amount`: al no
+ * mandar monto, PayZen crea una transacción de tipo VERIFICATION (monto 0)
+ * en vez de una de tipo DEBIT.
+ */
+function buildTokenPayload(input, orderId, country, acquirer) {
+  const email = String(input.email || '').trim();
+  if (!email) throw new Error('El correo es obligatorio para crear un token.');
+
+  const reference = String(input.reference || '').trim();
+
+  const payload = {
+    currency: country.currency,
+    orderId,
+    customer: { email },
+    transactionOptions: {
+      cardOptions: { mid: acquirer.mid || '' },
+    },
+  };
+
+  if (reference) payload.customer.reference = reference;
+
+  // Mismos callbacks que un pago normal: si llega un IPN o un
+  // /success /refused, receivePayzenEvent lo va a poder ubicar
+  // porque findOrderRecord() busca en pagos Y en tokens.
+  if (CB_IPN) {
+    payload.ipnTargetUrl = CB_IPN;
+    payload.urlSuccess   = CB_SUCCESS;
+    payload.urlRefused   = CB_REFUSED;
+  }
+
+  return payload;
+}
+
+/**
  * Verifica que la firma HMAC-SHA256 que envía PayZen sea legítima.
  *
  * ¿Por qué timingSafeEqual en vez de ===?
@@ -184,6 +258,19 @@ function verifyPayzenSignature(answer, hash) {
     Buffer.from(hash,        'hex'), // 32 bytes
     Buffer.from(expectedHex, 'hex'), // 32 bytes
   );
+}
+
+/**
+ * Aplica al registro (pago o token) el resultado que trae un `answer` de
+ * PayZen: el estado de la orden y, si vino, el alias de la tarjeta
+ * (transactions[0].paymentMethodToken). Esto último aplica tanto a pagos
+ * con REGISTER_PAY/ASK_REGISTER_PAY como a Charge/CreateToken.
+ */
+function applyAnswerToRecord(record, answer) {
+  if (!record || !answer) return;
+  if (answer.orderStatus) record.status = answer.orderStatus;
+  const alias = answer.transactions?.[0]?.paymentMethodToken;
+  if (alias) record.paymentMethodToken = alias;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -230,6 +317,7 @@ export async function createPayment(req, res) {
       acquirer:  input.acquirer,
       dni:       input.dni || null,
       status:    'CREATED',
+      paymentMethodToken: null,
       createdAt: new Date().toISOString(),
       events:    [],
     };
@@ -238,6 +326,71 @@ export async function createPayment(req, res) {
 
     // Registramos en el índice para que los lookups futuros sean O(1).
     paymentIndex.set(orderId, payment);
+
+    return json(res, 201, { orderId, formToken: result.answer.formToken });
+  } catch (error) {
+    return json(res, 400, { error: error.message || 'Solicitud inválida.' });
+  }
+}
+
+/**
+ * POST /api/tokens
+ *
+ * Crea un token de tarjeta SIN cobrar nada (Charge/CreateToken).
+ * PayZen genera igualmente un formToken para mostrar el formulario
+ * seguro; al terminar, la transacción es de tipo VERIFICATION
+ * (monto 0) y el alias queda en transactions[0].paymentMethodToken.
+ */
+export async function createToken(req, res) {
+  if (!AUTH_HEADER) {
+    return json(res, 503, { error: 'Configura PAYZEN_SITE_ID y PAYZEN_REST_API_KEY en .env.' });
+  }
+  if (!TOKEN_API_URL) {
+    return json(res, 503, { error: 'PAYZEN_API_URL inválida: no se pudo construir la URL de Charge/CreateToken.' });
+  }
+
+  try {
+    const input    = await parseJsonBody(req);
+    const country  = COUNTRIES[input.country];
+    if (!country) throw new Error('País no válido.');
+
+    const acquirer = country.acquirers[input.acquirer];
+    if (!acquirer) throw new Error('Adquirente no válido para este país.');
+
+    const orderId = `${country.orderPrefix}-TOKEN-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const payload = buildTokenPayload(input, orderId, country, acquirer);
+
+    const response = await fetch(TOKEN_API_URL, {
+      method: 'POST',
+      headers: { authorization: AUTH_HEADER, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const result = await response.json().catch(() => null);
+
+    if (!response.ok || !result?.answer?.formToken) {
+      const message = result?.answer?.errorMessage || result?.answer?.errorCode
+        || 'PayZen no devolvió un formToken.';
+      console.error('[PayZen] CreateToken rechazado', { httpStatus: response.status, message });
+      return json(res, 502, { error: message });
+    }
+
+    const token = {
+      orderId,
+      currency:  country.currency,
+      country:   input.country,
+      acquirer:  input.acquirer,
+      email:     payload.customer.email,
+      reference: payload.customer.reference || null,
+      status:    'CREATED',
+      paymentMethodToken: null,
+      createdAt: new Date().toISOString(),
+      events:    [],
+    };
+    addEvent(token, 'CREATE_TOKEN', { orderStatus: 'CREATED' });
+    tokens.unshift(token);
+
+    // Registramos en el índice para que los lookups futuros sean O(1).
+    tokenIndex.set(orderId, token);
 
     return json(res, 201, { orderId, formToken: result.answer.formToken });
   } catch (error) {
@@ -260,6 +413,19 @@ export function getPayment(req, res, orderId) {
   return json(res, 200, payment);
 }
 
+/**
+ * GET /api/tokens/:orderId
+ *
+ * Igual que getPayment, pero para tokens: devuelve el registro
+ * completo (incluye events, y paymentMethodToken una vez que
+ * el formulario Krypton termine la verificación).
+ */
+export function getToken(req, res, orderId) {
+  const token = findToken(orderId);
+  if (!token) return json(res, 404, { error: 'Token no encontrado.' });
+  return json(res, 200, token);
+}
+
 export async function receivePayzenEvent(req, res, eventType) {
   const raw    = await readBody(req);
   const params = new URLSearchParams(raw);
@@ -273,11 +439,11 @@ export async function receivePayzenEvent(req, res, eventType) {
   }
 
   const verified = verifyPayzenSignature(answerText, params.get('kr-hash'));
-  // findPayment usa el Map → O(1) en vez de array.find() → O(n).
-  const payment  = findPayment(answer?.orderDetails?.orderId);
+  // findOrderRecord busca en pagos Y tokens → O(1) en vez de array.find() → O(n).
+  const record   = findOrderRecord(answer?.orderDetails?.orderId);
 
-  if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
-  addEvent(payment, eventType, answer, verified);
+  applyAnswerToRecord(record, answer);
+  addEvent(record, eventType, answer, verified);
 
   if (eventType === 'IPN') {
     cors(res);
@@ -292,10 +458,10 @@ export async function receivePayzenEvent(req, res, eventType) {
 
 export async function clientResult(req, res) {
   try {
-    const answer  = await parseJsonBody(req);
-    const payment = findPayment(answer?.orderDetails?.orderId);
-    if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
-    addEvent(payment, 'CLIENT_RESULT', answer, false);
+    const answer = await parseJsonBody(req);
+    const record = findOrderRecord(answer?.orderDetails?.orderId);
+    applyAnswerToRecord(record, answer);
+    addEvent(record, 'CLIENT_RESULT', answer, false);
     return json(res, 202, { received: true });
   } catch {
     return json(res, 400, { error: 'Resultado de cliente inválido.' });
@@ -315,9 +481,9 @@ export async function mobileResult(req, res) {
     catch { return json(res, 400, { error: 'kr-answer no es JSON válido.' }); }
 
     const verified = verifyPayzenSignature(answerText, hash);
-    const payment  = findPayment(answer?.orderDetails?.orderId);
-    if (payment && answer?.orderStatus) payment.status = answer.orderStatus;
-    addEvent(payment, 'MOBILE_RESULT', answer, verified);
+    const record   = findOrderRecord(answer?.orderDetails?.orderId);
+    applyAnswerToRecord(record, answer);
+    addEvent(record, 'MOBILE_RESULT', answer, verified);
 
     return json(res, 200, { verified, orderStatus: answer?.orderStatus ?? null });
   } catch {

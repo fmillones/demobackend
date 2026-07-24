@@ -7,17 +7,19 @@
  *  3. Rutas dinámicas manejadas con slice() en vez de split().pop()
  *  4. Respuesta de /api/config pre-construida y congelada (no cambia en runtime)
  *
- * RUTAS NUEVAS:
+ * RUTAS:
  *  - GET /api/payments/:orderId              → un solo pago con tarjeta (payzen.getPayment)
  *  - GET /api/payments/qr/record/:txId       → registro local de un QR, sin llamar a Atix
+ *  - POST /api/tokens                        → crea un token de tarjeta sin pago (payzen.createToken)
+ *  - GET /api/tokens/:orderId                → un solo registro de token (payzen.getToken)
  */
 
 import http from 'node:http';
 import { config, apiOrigin } from './config.mjs';
 import { publicCountries } from './countries.mjs';
-import { payments, qrPayments } from './store.mjs';
+import { payments, tokens, qrPayments } from './store.mjs';
 import { cors, json } from './http-utils.mjs';
-import { createPayment, receivePayzenEvent, clientResult, mobileResult, getPayment } from './payzen.mjs';
+import { createPayment, receivePayzenEvent, clientResult, mobileResult, getPayment, createToken, getToken } from './payzen.mjs';
 import { createQrPayment, queryQrPayment, receiveAtixWebhook, getQrPaymentRecord } from './atix.mjs';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -55,6 +57,10 @@ const QR_PREFIX_LEN = QR_PREFIX.length;
 const PAYMENT_PREFIX = '/api/payments/';
 const PAYMENT_PREFIX_LEN = PAYMENT_PREFIX.length;
 
+// Ruta para leer un solo registro de token por su orderId.
+const TOKEN_PREFIX = '/api/tokens/';
+const TOKEN_PREFIX_LEN = TOKEN_PREFIX.length;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // TABLA DE RUTAS ESTÁTICAS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -79,14 +85,18 @@ const ROUTES = new Map([
   ['GET /api/config',                  (_req, res) => json(res, 200, CONFIG_PAYLOAD)],
   // publicCountries() puede ser dinámica (p.ej. filtrada por rol), se llama en cada request.
   ['GET /api/countries',               (_req, res) => json(res, 200, publicCountries())],
-  // payments y qrPayments son referencias al store; si el store muta, la respuesta refleja el estado actual.
+  // payments, tokens y qrPayments son referencias al store; si el store muta, la respuesta refleja el estado actual.
   ['GET /api/payments',                (_req, res) => json(res, 200, payments)],
   ['GET /api/payments/qr',             (_req, res) => json(res, 200, qrPayments)],
+  ['GET /api/tokens',                  (_req, res) => json(res, 200, tokens)],
 
   // ── Pagos con tarjeta PayZen ──────────────────────────────────────────────
   ['POST /api/payments',               createPayment],
   ['POST /api/payments/client-result', clientResult],
   ['POST /api/payments/mobile-result', mobileResult],
+
+  // ── Tokens de tarjeta sin pago (Charge/CreateToken) ───────────────────────
+  ['POST /api/tokens',                 createToken],
 
   // ── Pagos QR Atix ─────────────────────────────────────────────────────────
   ['POST /api/payments/qr',            createQrPayment],
@@ -164,6 +174,13 @@ http.createServer(async (req, res) => {
   // ya se resolvieron ahí arriba; a este punto solo llegan orderIds reales.
   if (method === 'GET' && pathname.startsWith(PAYMENT_PREFIX)) {
     return getPayment(req, res, pathname.slice(PAYMENT_PREFIX_LEN));
+  }
+
+  // ── Ruta dinámica: GET /api/tokens/:orderId ────────────────────────────────
+  // Va DESPUÉS del Map porque "/api/tokens" exacto ya se resolvió ahí arriba;
+  // a este punto solo llegan orderIds reales de tokens.
+  if (method === 'GET' && pathname.startsWith(TOKEN_PREFIX)) {
+    return getToken(req, res, pathname.slice(TOKEN_PREFIX_LEN));
   }
 
   // ── 404 ───────────────────────────────────────────────────────────────────

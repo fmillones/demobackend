@@ -9,6 +9,10 @@
 // Lista de pagos con tarjeta (PayZen), del más nuevo al más viejo.
 export const payments = [];
 
+// Lista de tokens de tarjeta creados sin pago (PayZen Charge/CreateToken),
+// del más nuevo al más viejo.
+export const tokens = [];
+
 // Lista de pagos con QR (Atix), del más nuevo al más viejo.
 // Se usa para mostrar el "log" de eventos en el frontend.
 export const qrPayments = [];
@@ -49,7 +53,7 @@ export function findQrByReference(reference) {
 }
 
 /**
- * Anota un "evento" en la historia de un pago (tarjeta o QR).
+ * Anota un "evento" en la historia de un pago (tarjeta, token o QR).
  * Es como escribir una línea nueva en el diario de ese pago:
  * "a las 10:03 pasó esto, y el resultado fue este otro".
  */
