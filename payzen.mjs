@@ -163,7 +163,7 @@ function buildPayzenPayload(input, orderId, country, acquirer) {
     amount: amountMinor,
     currency: country.currency,
     orderId,
-    formAction: 'REGISTER_PAY',
+    formAction: 'PAYMENT',
     customer: { email: String(input.email || 'cliente@test.com').trim() },
     transactionOptions: {
       cardOptions: { mid: acquirer.mid || '' },
