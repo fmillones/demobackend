@@ -33,7 +33,7 @@ export const COUNTRIES = Object.freeze({
     logo: '/images/countries/ar.svg',
     acquirers: {
       PAYWAY:   { name: 'Payway',   mid: '04020391', logo: '/images/acquirers/payway.svg' },
-      FISERV:   { name: 'Fiserv',   mid: '96403063', logo: '/images/acquirers/fiserv.svg' },
+      FISERV:   { name: 'Fiserv',   mid: '5930715644726', logo: '/images/acquirers/fiserv.svg' },
       PAGONEXT: { name: 'PagoNext', mid: '00000001', logo: '/images/acquirers/pagonext.svg' },
     },
   },
