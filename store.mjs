@@ -20,14 +20,6 @@ export const qrPayments = [];
 // ─────────────────────────────────────────────────────────────
 // Índices rápidos (como el índice al final de un libro)
 // ─────────────────────────────────────────────────────────────
-// Buscar "¿cuál es el pago con transactionId 58741?" revisando
-// TODA la lista, pago por pago (array.find), es lento si hay
-// miles de pagos guardados.
-//
-// Un Map es como el índice de un libro: en vez de leer todas las
-// páginas para encontrar una palabra, vas directo a la página
-// correcta. Buscar en un Map es casi instantáneo, sin importar
-// cuántos pagos existan.
 const qrByTransactionId = new Map();
 const qrByReference = new Map();
 
@@ -56,14 +48,20 @@ export function findQrByReference(reference) {
  * Anota un "evento" en la historia de un pago (tarjeta, token o QR).
  * Es como escribir una línea nueva en el diario de ese pago:
  * "a las 10:03 pasó esto, y el resultado fue este otro".
+ *
+ * `data` puede venir de dos formas distintas según el origen:
+ *  - Envuelto en { answer, rawBody?, krHash?, ... } → eventos de PayZen
+ *    (IPN, CLIENT_RESULT, MOBILE_RESULT), donde el status real vive en
+ *    data.answer.orderStatus.
+ *  - Plano (p.ej. { resultCode, ... } de Atix, o { status: 'PENDING' }
+ *    de CREATE_PAYMENT/CREATE_QR) → el status vive directo en data.
+ * Por eso el log revisa ambos casos antes de mostrar '-'.
  */
 export function addEvent(payment, type, data, verified = null) {
   const entry = { at: new Date().toISOString(), type, verified, data };
   if (payment) payment.events.push(entry);
 
   const id = payment?.orderId || payment?.reference || payment?.transactionId || '?';
-  // data ahora puede venir envuelto en { answer, ... } (IPN/CLIENT_RESULT)
-  // o plano (ATIX_WEBHOOK, QUERY_QR, etc.) — soportamos ambos casos.
   const status = data?.answer?.orderStatus ?? data?.orderStatus ?? data?.resultCode ?? data?.status ?? '-';
   console.log(`[Event] ${type} | id: ${id} | status: ${status} | verified: ${verified}`);
   return entry;
