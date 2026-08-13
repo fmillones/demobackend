@@ -62,7 +62,9 @@ export function addEvent(payment, type, data, verified = null) {
   if (payment) payment.events.push(entry);
 
   const id = payment?.orderId || payment?.reference || payment?.transactionId || '?';
-  const status = data?.orderStatus || data?.resultCode || data?.status || '-';
+  // data ahora puede venir envuelto en { answer, ... } (IPN/CLIENT_RESULT)
+  // o plano (ATIX_WEBHOOK, QUERY_QR, etc.) — soportamos ambos casos.
+  const status = data?.answer?.orderStatus ?? data?.orderStatus ?? data?.resultCode ?? data?.status ?? '-';
   console.log(`[Event] ${type} | id: ${id} | status: ${status} | verified: ${verified}`);
   return entry;
 }

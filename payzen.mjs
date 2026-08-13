@@ -490,3 +490,64 @@ export async function mobileResult(req, res) {
     return json(res, 400, { error: 'Resultado móvil inválido.' });
   }
 }
+
+export async function receivePayzenEvent(req, res, eventType) {
+  const raw    = await readBody(req);
+  const params = new URLSearchParams(raw);
+  const answerText = params.get('kr-answer');
+
+  let answer;
+  try {
+    answer = answerText ? JSON.parse(answerText) : JSON.parse(raw);
+  } catch {
+    answer = { raw };
+  }
+
+  const krHash          = params.get('kr-hash');
+  const krHashAlgorithm = params.get('kr-hash-algorithm');
+  const krHashKey       = params.get('kr-hash-key');
+
+  const verified = verifyPayzenSignature(answerText, krHash);
+  // findOrderRecord busca en pagos Y tokens → O(1) en vez de array.find() → O(n).
+  const record   = findOrderRecord(answer?.orderDetails?.orderId);
+
+  applyAnswerToRecord(record, answer);
+
+  // Guardamos el answer parseado (para que el resto del código siga
+  // funcionando igual) PERO además guardamos el body crudo tal cual
+  // llegó y los campos de firma (kr-hash, kr-hash-algorithm,
+  // kr-hash-key), que SOLO vienen en el IPN — nunca en CLIENT_RESULT.
+  // Esto es lo que te permite comparar "en puro" un evento del otro.
+  addEvent(record, eventType, {
+    answer,
+    rawBody: raw,
+    krHash,
+    krHashAlgorithm,
+    krHashKey,
+  }, verified);
+
+  if (eventType === 'IPN') {
+    cors(res);
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    return res.end('OK');
+  }
+
+  // BACK_LINK ya está construido; no hay concatenación aquí.
+  const title = answer?.orderStatus === 'PAID' ? 'Pago aprobado' : 'Resultado del pago';
+  html(res, 200, `<!doctype html><meta charset="utf-8"><title>${title}</title><h1>${title}</h1>${BACK_LINK}`);
+}
+
+export async function clientResult(req, res) {
+  try {
+    const answer = await parseJsonBody(req);
+    const record = findOrderRecord(answer?.orderDetails?.orderId);
+    applyAnswerToRecord(record, answer);
+    // Mismo formato { answer, ... } que IPN, pero sin rawBody de form
+    // ni campos de firma — porque este SÍ es JSON puro del navegador,
+    // sin kr-hash (el cliente nunca conoce la clave de firma).
+    addEvent(record, 'CLIENT_RESULT', { answer }, false);
+    return json(res, 202, { received: true });
+  } catch {
+    return json(res, 400, { error: 'Resultado de cliente inválido.' });
+  }
+}
