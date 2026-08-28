@@ -33,7 +33,7 @@ export const COUNTRIES = Object.freeze({
     logo: '/images/countries/ar.svg',
     acquirers: {
       PAYWAY:   { name: 'Payway',   mid: '04020391', logo: '/images/acquirers/payway.svg' },
-      FISERV:   { name: 'Fiserv',   mid: '5930715644726', logo: '/images/acquirers/fiserv.svg' },
+      FISERV:   { name: 'Fiserv',   mid: '', logo: '/images/acquirers/fiserv.svg' },
       PAGONEXT: { name: 'PagoNext', mid: '00000001', logo: '/images/acquirers/pagonext.svg' },
     },
   },
@@ -42,14 +42,14 @@ export const COUNTRIES = Object.freeze({
     logo: '/images/countries/cl.svg',
     acquirers: {
       TRANSBANK: { name: 'Transbank', mid: '', logo: '/images/acquirers/transbank.svg' },
-      KLAP:      { name: 'Klap',      mid: '', logo: '/images/acquirers/klap.svg' },
+      KLAP:      { name: 'Klap',      mid: '2323232323', logo: '/images/acquirers/klap.svg' },
     },
   },
   UY: {
     name: 'Uruguay', currency: 'UYU', decimals: 2, orderPrefix: 'UY',
     logo: '/images/countries/uy.svg',
     acquirers: {
-      FISERV: { name: 'Fiserv', mid: '', logo: '/images/acquirers/fiserv.svg' },
+      FISERV: { name: 'Fiserv', mid: '96403063', logo: '/images/acquirers/fiserv.svg' },
     },
   },
 });

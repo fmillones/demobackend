@@ -309,6 +309,13 @@ export async function receivePayzenEvent(req, res, eventType) {
 
   applyAnswerToRecord(record, answer);
 
+  // Evita duplicados: si ya guardamos un IPN con el mismo kr-hash, no lo repitas.
+  if (eventType === 'IPN' && record?.events?.some(e => e.type === 'IPN' && e.data?.krHash === krHash)) {
+    cors(res);
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    return res.end('OK');
+  }
+
   addEvent(record, eventType, {
     answer,
     rawBody: raw,
